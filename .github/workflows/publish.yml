@@ -49,6 +49,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet test LaptopControl.sln -c Release --no-build --nologo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/InstallerRecovery.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./installer/Build.ps1
       - name: Firmar y publicar
         shell: pwsh
