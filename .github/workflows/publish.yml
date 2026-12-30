@@ -1,0 +1,70 @@
+name: Publicar actualización
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Versión de tres números (por ejemplo 1.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-laptopcontrol
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: IsaacRG15/LaptopControl
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Validar versión
+        shell: pwsh
+        env:
+          NEXT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:NEXT_VERSION -notmatch '^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$') { throw 'Versión inválida' }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'No se pudo comprobar el historial' }
+          foreach ($release in $releases) {
+            if ($release.tag_name -match '^v(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -ge [version]$env:NEXT_VERSION) { throw 'Publica una versión mayor' }
+          }
+          "Version=$env:NEXT_VERSION" >> $env:GITHUB_ENV
+      - name: Compilar y probar
+        shell: pwsh
+        run: |
+          dotnet build LaptopControl.sln -c Release --nologo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet test LaptopControl.sln -c Release --no-build --nologo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./installer/Build.ps1
+      - name: Firmar y publicar
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $package = 'artifacts/LaptopControl-Agent-win-x64.zip'
+          $core = (Resolve-Path 'artifacts/LaptopControl-Agent-win-x64/agent/LaptopControl.Core.dll').Path
+          if ([Reflection.AssemblyName]::GetAssemblyName($core).Version.ToString(3) -ne $env:Version) { throw 'Versión compilada incorrecta' }
+          $payload = [Text.Encoding]::UTF8.GetBytes((@{ Version=$env:Version; Sha256=(Get-FileHash $package).Hash } | ConvertTo-Json -Compress))
+          $key = [Security.Cryptography.RSA]::Create()
+          $key.FromXmlString($env:RELEASE_SIGNING_KEY.Trim())
+          if ($key.ToXmlString($false) -ne (Get-Content src/LaptopControl.Agent/UpdatePublicKey.xml -Raw).Trim()) { throw 'Clave incorrecta' }
+          $signature = $key.SignData($payload, 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+          $key.Dispose()
+          @{Payload=[Convert]::ToBase64String($payload); Signature=[Convert]::ToBase64String($signature)} | ConvertTo-Json -Compress | Set-Content release.json -Encoding utf8NoBOM
+          gh release create "v$env:Version" $package release.json --repo $env:GITHUB_REPOSITORY --target main --title "LaptopControl $env:Version" --notes "Actualización de Agent y Session para Windows x64." --latest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
